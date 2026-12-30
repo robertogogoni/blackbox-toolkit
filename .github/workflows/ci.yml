@@ -61,3 +61,23 @@ jobs:
           test -f /workspace/blackbox/inventory.txt
           du -sh /workspace/blackbox /workspace/rae
           df -h
+
+      - name: Verify --check and blackbox-doctor
+        run: |
+          export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
+          bash install.sh --check
+          blackbox-doctor
+
+      - name: Repair a deleted component
+        run: |
+          export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
+          rm -f /workspace/blackbox/uv-bin/androguard
+          if bash install.sh --check; then
+            echo "expected --check to fail after deleting androguard" >&2
+            exit 1
+          fi
+          bash install.sh --repair --agent none
+          bash install.sh --check
+          blackbox-doctor
+          androguard --version
+          test -x /workspace/blackbox/uv-bin/androguard
