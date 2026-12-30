@@ -1,8 +1,28 @@
 # Blackbox toolkit
 
+[![CI](https://github.com/robertogogoni/blackbox-toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/robertogogoni/blackbox-toolkit/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![REA 7.2.0](https://img.shields.io/badge/REA-7.2.0-informational)](https://github.com/morluto/rea)
+[![Ghidra 12.2](https://img.shields.io/badge/Ghidra-12.2-informational)](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build)
+
 One-command installer for **Blackbox**, a reverse-engineering toolkit that runs on a Debian/Ubuntu-like x86_64 Linux machine (including a Grok Bot cloud computer). It installs REA with Ghidra, reverse-api-engineer, androguard, and optionally one coding-agent CLI.
 
 Durable files go under `/workspace` by default. Directories named `dist`, `build`, `out`, `coverage`, or `target`, and dot-cache directories under `/workspace`, are wiped when the machine is replaced, so this installer never stores the toolkit there.
+
+![Blackbox doctor and REA search demo](docs/blackbox-demo.gif)
+
+## What can it do?
+
+Ask a coding agent, or run the matching CLI yourself:
+
+- **Is this file safe?** Inspect a local binary or APK with REA or androguard before you trust it. Prefer static analysis; never execute an untrusted sample.
+- **What does this app send to the internet?** Search strings, decompile interesting procedures, and review network-related code paths on software you own or are authorized to examine.
+- **Make an API client for this site.** Use reverse-api-engineer on a site you own or are authorized to test, then review the generated client before running it.
+
+```bash
+blackbox-doctor
+rea search /bin/ls entry --kind procedures --provider ghidra --json
+```
 
 ## Install
 
@@ -32,6 +52,8 @@ Inspect the pinned versions, download URLs, checksums, and install paths before 
 | --- | --- | --- |
 | `--agent claude\|codex\|none` | `none` | Install that agent CLI under the prefix and set `RAE_HOME/config.json` `sdk` |
 | `--prefix DIR` / `BLACKBOX_PREFIX` | `/workspace` | Durable install prefix |
+| `--check` | off | Read-only status table; exit non-zero if anything is missing or unhealthy |
+| `--repair` | off | Check, install or upgrade only missing or outdated components, then re-check |
 | `RAE_HOME` | `/workspace/rae` | reverse-api-engineer data and config. Keep this path short |
 | `BLACKBOX_REA_VERSION` | `7.2.0` | `rea-agents` pin |
 | `BLACKBOX_RAE_VERSION` | `0.20.0` | `reverse-api-engineer` pin |
@@ -62,9 +84,28 @@ Approximate disk use is **about 3.5 GB**.
 | reverse-api-engineer home | `/workspace/rae` | Short path on purpose |
 | Inventory | `$BLACKBOX_PREFIX/blackbox/inventory.txt` | Versions and paths from the last run |
 
-Commands: `rea`, `rea-agents`, `reverse-api-engineer`, `rae`, `androguard`, and `claude` or `codex` when requested.
+Commands: `rea`, `rea-agents`, `reverse-api-engineer`, `rae`, `androguard`, `blackbox-doctor`, and `claude` or `codex` when requested.
 
 The installer refuses to overwrite an unrelated existing binary of the same name.
+
+### Check and repair
+
+`install.sh --check` is read-only. It prints a table of every component with the expected version, the installed version (`MISSING` or `OUTDATED` when needed), the path, and a health result. It exits non-zero if anything is missing or unhealthy.
+
+```bash
+bash install.sh --check
+blackbox-doctor
+```
+
+`blackbox-doctor` is the PATH wrapper for `--check`.
+
+`install.sh --repair` runs the check, installs or upgrades only the missing or outdated pieces, then checks again:
+
+```bash
+bash install.sh --repair --agent none
+```
+
+Plain `bash install.sh` still performs a full idempotent install.
 
 ## Manual install (do it yourself)
 

@@ -29,10 +29,13 @@ BLACKBOX_JDK_URL="${BLACKBOX_JDK_URL:-https://github.com/adoptium/temurin25-bina
 BLACKBOX_JDK_SHA256="${BLACKBOX_JDK_SHA256:-760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0}"
 
 AGENT="none"
+AGENT_SET=0
+MODE="install"
 NODE_BIN=""
 BIN_DIR=""
 PATH_HINT=0
 SUDO=()
+CHECK_FAILED=0
 
 JDK_DIR="$BLACKBOX_ROOT/jdk25"
 GHIDRA_DIR="$BLACKBOX_ROOT/ghidra"
@@ -50,12 +53,14 @@ MARKER_NAME=".blackbox-toolkit"
 
 usage() {
   cat <<'EOF'
-Usage: install.sh [--agent claude|codex|none] [--prefix DIR] [--help]
+Usage: install.sh [--agent claude|codex|none] [--prefix DIR] [--check|--repair] [--help]
 
 Install the Blackbox reverse-engineering toolkit.
 
   --agent claude|codex|none   Optional coding-agent CLI (default: none)
   --prefix DIR                Durable install prefix (default: /workspace)
+  --check                     Read-only status table; exit non-zero if anything is missing or unhealthy
+  --repair                    Check, install or upgrade only missing/outdated components, then re-check
   --help                      Show this help
 
 Environment:
@@ -101,6 +106,10 @@ abspath() {
   fi
 }
 
+resolve_abs() {
+  python3 -c 'import os,sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$1"
+}
+
 is_wiped_dirname() {
   case "$1" in
     dist | build | out | coverage | target) return 0 ;;
@@ -130,10 +139,22 @@ parse_args() {
       --agent)
         [ $# -ge 2 ] || die "--agent requires a value: claude, codex, or none"
         AGENT=$2
+        AGENT_SET=1
         shift 2
         ;;
       --agent=*)
         AGENT=${1#--agent=}
+        AGENT_SET=1
+        shift
+        ;;
+      --check)
+        [ "$MODE" = install ] || die "use only one of --check or --repair"
+        MODE=check
+        shift
+        ;;
+      --repair)
+        [ "$MODE" = install ] || die "use only one of --check or --repair"
+        MODE=repair
         shift
         ;;
       --prefix)
@@ -164,9 +185,14 @@ parse_args() {
 }
 
 refresh_paths() {
-  BLACKBOX_PREFIX=$(abspath "$BLACKBOX_PREFIX")
+  if [ "$MODE" = check ]; then
+    BLACKBOX_PREFIX=$(resolve_abs "$BLACKBOX_PREFIX")
+    RAE_HOME=$(resolve_abs "$RAE_HOME")
+  else
+    BLACKBOX_PREFIX=$(abspath "$BLACKBOX_PREFIX")
+    RAE_HOME=$(abspath "$RAE_HOME")
+  fi
   BLACKBOX_ROOT="$BLACKBOX_PREFIX/blackbox"
-  RAE_HOME=$(abspath "$RAE_HOME")
   JDK_DIR="$BLACKBOX_ROOT/jdk25"
   GHIDRA_DIR="$BLACKBOX_ROOT/ghidra"
   REA_DIR="$BLACKBOX_ROOT/rea"
@@ -522,6 +548,20 @@ exec "$UV_TOOL_BIN_DIR/androguard" "\$@"
 EOF
 )"
 
+  write_wrapper blackbox-doctor "$(cat <<EOF
+#!/usr/bin/env bash
+# Read-only Blackbox status check. Installed by Blackbox.
+set -euo pipefail
+export BLACKBOX_PREFIX="\${BLACKBOX_PREFIX:-$BLACKBOX_PREFIX}"
+export RAE_HOME="\${RAE_HOME:-$RAE_HOME}"
+if [ ! -f "$BLACKBOX_ROOT/install.sh" ]; then
+  echo "blackbox-doctor: missing $BLACKBOX_ROOT/install.sh; download install.sh and rerun it" >&2
+  exit 1
+fi
+exec bash "$BLACKBOX_ROOT/install.sh" --check "\$@"
+EOF
+)"
+
   if [ "$AGENT" = claude ]; then
     write_wrapper claude "$(cat <<EOF
 #!/usr/bin/env bash
@@ -605,6 +645,7 @@ link_wrappers() {
   place_link "$WRAPPER_DIR/reverse-api-engineer" "$BIN_DIR/reverse-api-engineer"
   place_link "$WRAPPER_DIR/reverse-api-engineer" "$BIN_DIR/rae"
   place_link "$WRAPPER_DIR/androguard" "$BIN_DIR/androguard"
+  place_link "$WRAPPER_DIR/blackbox-doctor" "$BIN_DIR/blackbox-doctor"
   if [ "$AGENT" = claude ]; then
     place_link "$WRAPPER_DIR/claude" "$BIN_DIR/claude"
   fi
@@ -663,6 +704,325 @@ run_checks() {
   du -sh "$BLACKBOX_ROOT" "$RAE_HOME"
 }
 
+persist_installer() {
+  local src=""
+  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    src=$(resolve_abs "${BASH_SOURCE[0]}")
+  fi
+  if [ -n "$src" ] && [ -f "$src" ]; then
+    cp "$src" "$BLACKBOX_ROOT/install.sh"
+    chmod 755 "$BLACKBOX_ROOT/install.sh"
+    return 0
+  fi
+  if [ -f "$BLACKBOX_ROOT/install.sh" ]; then
+    return 0
+  fi
+  # curl | bash has no readable script path. Keep a note; --check still works
+  # from a downloaded install.sh, and blackbox-doctor will explain the gap.
+  printf 'warning: could not persist install.sh; download it and rerun to enable blackbox-doctor\n' >&2
+}
+
+inventory_agent() {
+  if [ -f "$INVENTORY_FILE" ]; then
+    awk '/^agent:/{print $2; exit}' "$INVENTORY_FILE"
+  fi
+}
+
+detect_agent_for_check() {
+  local found
+  if [ "$AGENT_SET" -eq 1 ]; then
+    return 0
+  fi
+  found=$(inventory_agent || true)
+  case "$found" in
+    claude | codex) AGENT=$found ;;
+    *)
+      if [ -x "$WRAPPER_DIR/claude" ]; then
+        AGENT=claude
+      elif [ -x "$WRAPPER_DIR/codex" ]; then
+        AGENT=codex
+      else
+        AGENT=none
+      fi
+      ;;
+  esac
+}
+
+print_check_row() {
+  printf '%-28s %-12s %-18s %-10s %s\n' "$1" "$2" "$3" "$5" "$4"
+}
+
+mark_check_fail() {
+  CHECK_FAILED=1
+}
+
+check_jdk() {
+  local installed="MISSING" health="missing"
+  if [ -x "$JDK_DIR/bin/java" ] && [ -x "$JDK_DIR/bin/javac" ]; then
+    installed=$("$JDK_DIR/bin/java" -version 2>&1 | awk -F '"' '/version/{print $2; exit}')
+    if printf '%s' "$installed" | grep -q '^25'; then
+      health="ok"
+    else
+      installed="OUTDATED"
+      health="unhealthy"
+      mark_check_fail
+    fi
+  else
+    mark_check_fail
+  fi
+  print_check_row "jdk25" "25" "$installed" "$JDK_DIR" "$health"
+}
+
+check_ghidra() {
+  local installed="MISSING" health="missing"
+  if [ -f "$GHIDRA_DIR/Ghidra/application.properties" ] && [ -x "$GHIDRA_DIR/support/analyzeHeadless" ]; then
+    installed=$(awk -F= '/^application.version=/{print $2; exit}' "$GHIDRA_DIR/Ghidra/application.properties")
+    if [ "$installed" = "$BLACKBOX_GHIDRA_VERSION" ]; then
+      health="ok"
+    else
+      installed="OUTDATED"
+      health="unhealthy"
+      mark_check_fail
+    fi
+  else
+    mark_check_fail
+  fi
+  print_check_row "ghidra" "$BLACKBOX_GHIDRA_VERSION" "$installed" "$GHIDRA_DIR" "$health"
+}
+
+check_rea() {
+  local installed="MISSING" health="missing"
+  if [ -n "$NODE_BIN" ] && [ -f "$REA_DIR/node_modules/rea-agents/package.json" ]; then
+    installed=$(rea_installed_version)
+    if [ "$installed" = "$BLACKBOX_REA_VERSION" ] && [ -f "$REA_DIR/node_modules/rea-agents/scripts/rea.mjs" ]; then
+      health="ok"
+    else
+      installed="OUTDATED"
+      health="unhealthy"
+      mark_check_fail
+    fi
+  else
+    mark_check_fail
+  fi
+  print_check_row "rea-agents" "$BLACKBOX_REA_VERSION" "$installed" "$REA_DIR" "$health"
+}
+
+check_rae() {
+  local installed="MISSING" health="missing"
+  local bin
+  bin=$(rae_bin)
+  if [ -x "$bin" ]; then
+    installed=$("$bin" --version 2>/dev/null | awk '{print $NF}')
+    if [ "$installed" = "$BLACKBOX_RAE_VERSION" ]; then
+      health="ok"
+    else
+      installed="OUTDATED"
+      health="unhealthy"
+      mark_check_fail
+    fi
+  else
+    mark_check_fail
+  fi
+  print_check_row "reverse-api-engineer" "$BLACKBOX_RAE_VERSION" "$installed" "$bin" "$health"
+}
+
+check_playwright() {
+  local installed="MISSING" health="missing"
+  if [ -d "$PLAYWRIGHT_BROWSERS_PATH" ] && find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 -type d -name 'chromium*' | grep -q .; then
+    installed="present"
+    health="ok"
+  else
+    mark_check_fail
+  fi
+  print_check_row "playwright-chromium" "chromium" "$installed" "$PLAYWRIGHT_BROWSERS_PATH" "$health"
+}
+
+check_androguard() {
+  local installed="MISSING" health="missing"
+  local bin="$UV_TOOL_BIN_DIR/androguard"
+  if [ -x "$bin" ]; then
+    installed=$("$bin" --version 2>/dev/null | awk '{print $NF}')
+    if [ "$installed" = "$BLACKBOX_ANDROGUARD_VERSION" ]; then
+      health="ok"
+    else
+      installed="OUTDATED"
+      health="unhealthy"
+      mark_check_fail
+    fi
+  else
+    mark_check_fail
+  fi
+  print_check_row "androguard" "$BLACKBOX_ANDROGUARD_VERSION" "$installed" "$bin" "$health"
+}
+
+check_rae_home() {
+  local installed="MISSING" health="missing"
+  if [ -d "$RAE_HOME" ] && [ -f "$RAE_HOME/config.json" ]; then
+    installed="present"
+    health="ok"
+  else
+    mark_check_fail
+  fi
+  print_check_row "rae-home" "config.json" "$installed" "$RAE_HOME" "$health"
+}
+
+check_wrapper() {
+  local name=$1
+  local path="$WRAPPER_DIR/$name"
+  local installed="MISSING" health="missing"
+  if [ -x "$path" ]; then
+    installed="present"
+    health="ok"
+  else
+    mark_check_fail
+  fi
+  print_check_row "wrapper-$name" "present" "$installed" "$path" "$health"
+}
+
+check_rea_doctor() {
+  local health="unhealthy"
+  local installed="MISSING"
+  if [ -x "$WRAPPER_DIR/rea" ]; then
+    installed="present"
+    if "$WRAPPER_DIR/rea" doctor --provider ghidra --json </dev/null 2>/dev/null | json_healthy; then
+      health="ok"
+    else
+      mark_check_fail
+    fi
+  else
+    mark_check_fail
+  fi
+  print_check_row "rea-ghidra-doctor" "healthy" "$installed" "$WRAPPER_DIR/rea" "$health"
+}
+
+check_rae_dry_run() {
+  local health="unhealthy"
+  local installed="MISSING"
+  if [ -x "$WRAPPER_DIR/reverse-api-engineer" ]; then
+    installed="present"
+    if "$WRAPPER_DIR/reverse-api-engineer" agent --headless --dry-run -u https://example.com -p "List the links" </dev/null 2>/dev/null | json_dry_run_ok >/dev/null; then
+      health="ok"
+    else
+      mark_check_fail
+    fi
+  else
+    mark_check_fail
+  fi
+  print_check_row "rae-dry-run" "status=ok" "$installed" "https://example.com" "$health"
+}
+
+check_agent_cli() {
+  local name=$1
+  local expected=$2
+  local wrapper="$WRAPPER_DIR/$name"
+  local installed="MISSING" health="missing"
+  if [ -x "$wrapper" ]; then
+    installed=$("$wrapper" --version 2>/dev/null | awk '{print $NF}')
+    if [ "$installed" = "$expected" ]; then
+      health="ok"
+    else
+      installed="OUTDATED"
+      health="unhealthy"
+      mark_check_fail
+    fi
+  else
+    mark_check_fail
+  fi
+  print_check_row "$name" "$expected" "$installed" "$wrapper" "$health"
+}
+
+run_check_table() {
+  CHECK_FAILED=0
+  detect_agent_for_check
+  printf 'Blackbox check\n'
+  printf 'prefix: %s\n' "$BLACKBOX_PREFIX"
+  printf 'root:   %s\n' "$BLACKBOX_ROOT"
+  printf 'rae:    %s\n\n' "$RAE_HOME"
+  print_check_row "COMPONENT" "EXPECTED" "INSTALLED" "PATH" "HEALTH"
+  check_jdk
+  check_ghidra
+  check_rea
+  check_rae
+  check_playwright
+  check_androguard
+  check_rae_home
+  check_wrapper rea
+  check_wrapper reverse-api-engineer
+  check_wrapper androguard
+  check_wrapper blackbox-doctor
+  check_rea_doctor
+  check_rae_dry_run
+  if [ "$AGENT" = claude ]; then
+    check_wrapper claude
+    check_agent_cli claude "$BLACKBOX_CLAUDE_VERSION"
+  fi
+  if [ "$AGENT" = codex ]; then
+    check_wrapper codex
+    check_agent_cli codex "$BLACKBOX_CODEX_VERSION"
+  fi
+  if [ "$CHECK_FAILED" -eq 0 ]; then
+    printf '\nAll checked components are present and healthy.\n'
+    return 0
+  fi
+  printf '\nOne or more components are missing, outdated, or unhealthy.\n'
+  return 1
+}
+
+run_repair() {
+  log "repair: checking current state"
+  run_check_table || true
+
+  NODE_BIN=$(command -v node)
+  persist_installer
+
+  if [ ! -x "$JDK_DIR/bin/javac" ] || ! "$JDK_DIR/bin/java" -version 2>&1 | grep -q 'version "25'; then
+    install_jdk
+  fi
+  if [ ! -x "$GHIDRA_DIR/support/analyzeHeadless" ] \
+    || ! grep -q "application.version=$BLACKBOX_GHIDRA_VERSION" "$GHIDRA_DIR/Ghidra/application.properties"; then
+    install_ghidra
+  fi
+  if [ "$(rea_installed_version)" != "$BLACKBOX_REA_VERSION" ] \
+    || [ ! -f "$REA_DIR/node_modules/rea-agents/scripts/rea.mjs" ]; then
+    install_rea
+  fi
+
+  export_uv_env
+  local rae_bin_path rae_py
+  rae_bin_path=$(rae_bin)
+  rae_py=$(rae_python)
+  if [ ! -x "$rae_bin_path" ] || ! "$rae_bin_path" --version 2>/dev/null | grep -q "$BLACKBOX_RAE_VERSION"; then
+    install_rae
+  else
+    if [ ! -d "$PLAYWRIGHT_BROWSERS_PATH" ] \
+      || ! find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 -type d -name 'chromium*' | grep -q .; then
+      log "Playwright Chromium"
+      "$rae_py" -m playwright install chromium </dev/null
+    fi
+  fi
+
+  if [ ! -x "$UV_TOOL_BIN_DIR/androguard" ] \
+    || ! "$UV_TOOL_BIN_DIR/androguard" --version 2>/dev/null | grep -q "$BLACKBOX_ANDROGUARD_VERSION"; then
+    install_androguard
+  fi
+
+  if [ ! -f "$RAE_HOME/config.json" ]; then
+    write_rae_config
+  fi
+
+  detect_agent_for_check
+  if [ "$AGENT" != none ]; then
+    install_agent
+  fi
+
+  write_wrappers
+  link_wrappers
+  write_inventory
+
+  log "repair: re-check"
+  run_check_table
+}
+
 write_inventory() {
   local now
   now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -696,6 +1056,15 @@ EOF
 main() {
   parse_args "$@"
   check_platform
+
+  if [ "$MODE" = check ]; then
+    need_cmd python3
+    NODE_BIN=$(command -v node || true)
+    refresh_paths
+    run_check_table
+    exit $?
+  fi
+
   check_prereqs
 
   ensure_dir "$BLACKBOX_PREFIX"
@@ -711,6 +1080,12 @@ main() {
   ensure_dir "$UV_CACHE_DIR"
   ensure_dir "$PLAYWRIGHT_BROWSERS_PATH"
 
+  if [ "$MODE" = repair ]; then
+    run_repair
+    exit $?
+  fi
+
+  persist_installer
   install_jdk
   install_ghidra
   install_rea
